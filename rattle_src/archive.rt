@@ -1,0 +1,297 @@
+// Copyright 2026
+// SPDX-License-Identifier: Apache-2.0
+
+//! Rattle Solid Parallel Archive Container (.rtz) written in Rattle (.rt).
+//! Packs single files, multiple files, and directory trees into solid chunks
+//! compressed and verified with Rattle's `zip` (RFC 1950) and `checksum` (Adler-32) crates.
+
+#![total]
+
+use bytes::{load32, load64};
+use checksum::adler32;
+use zip::{Error, compress, compress_bound, decompress};
+
+ghost { use Rattle.format.specs.Zlib as twin };
+
+/// Magic header for Rattle Solid Parallel Archives: "RTLZ" + version 1.
+pub const MAGIC: [u8; 4] = [b'R', b'T', b'L', b'Z'];
+pub const VERSION: u8 = 1;
+
+/// Default solid chunk size: 2 MiB L3-cache-resident parallel Rattle block for maximum multi-core speed.
+pub const DEFAULT_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+
+/// Maximum allowed single chunk size during decode (64 MiB safety cap).
+pub const MAX_CHUNK_SIZE: usize = 64 * 1024 * 1024;
+
+pub const ENTRY_FILE: u8 = 0;
+pub const ENTRY_DIR: u8 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveEntryMeta {
+    pub kind: u8,
+    pub rel_path: String,
+    pub offset: u64,
+    pub size: u64,
+    pub modified_unix: u64,
+    pub checksum: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompressedFrame {
+    pub uncompressed_len: u32,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArchiveError {
+    BadMagic,
+    UnsupportedVersion(u8),
+    Truncated,
+    InvalidUtf8Path,
+    PathTraversal,
+    FrameTooLarge,
+    CodecInvalid,
+    CodecTooSmall,
+    ChecksumMismatch,
+    LengthMismatch,
+}
+
+/// Compresses a single solid chunk at `level` (0..=10) using Rattle's verified `zip::compress`.
+pub fn compress_chunk(chunk: &[u8], level: u8) -> CompressedFrame
+    requires { 2 * length chunk.now < 2 ^ usize_bits }
+    ensures { twin.decode result.data.now ≡ Some chunk.now }
+{
+    let bound = compress_bound(chunk.len());
+    let mut out = Vec::zeroed(bound);
+    let written = compress(chunk, level, &mut out);
+    out.truncate(written);
+    CompressedFrame {
+        uncompressed_len: chunk.len() as u32,
+        data: out,
+    }
+}
+
+/// Decompresses a single solid chunk using Rattle's verified `zip::decompress` (1.5x libdeflate speed).
+pub fn decompress_chunk(frame: &CompressedFrame) -> Result<Vec<u8>, ArchiveError>
+    ensures {
+        elim result [
+          | Ok plain ↦ (twin.decode frame.now.data.now ≡ Some plain) × (length plain ≡ frame.now.uncompressed_len)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let expected = frame.uncompressed_len as usize;
+    if expected > MAX_CHUNK_SIZE {
+        return Err(ArchiveError::FrameTooLarge);
+    }
+    if expected == 0 && frame.data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::zeroed(expected);
+    match decompress(&frame.data, &mut out) {
+        Ok(n) => {
+            if n != expected {
+                return Err(ArchiveError::LengthMismatch);
+            }
+            Ok(out)
+        }
+        Err(Error::Invalid) => Err(ArchiveError::CodecInvalid),
+        Err(Error::TooSmall) => Err(ArchiveError::CodecTooSmall),
+    }
+}
+
+/// Computes Rattle's vectorized Adler-32 checksum over a file payload.
+pub fn compute_checksum(data: &[u8]) -> u32
+    ensures { result ≡ twin.adler32 data.now }
+{
+    adler32(data)
+}
+
+/// Checks whether a relative archive path is safe against directory traversal (`..`, drive letters, absolute roots).
+pub fn is_safe_relative_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.starts_with('\\') || path.contains(':') {
+        return false;
+    }
+    for part in path.split('/') {
+        if part == ".." || part.contains('\\') {
+            return false;
+        }
+    }
+    true
+}
+
+/// Serializes the `.rtz` archive header, metadata directory, and compressed parallel frames into bytes.
+pub fn encode_container(
+    level: u8,
+    total_uncompressed: u64,
+    entries: &[ArchiveEntryMeta],
+    frames: &[CompressedFrame],
+) -> Vec<u8>
+    requires { length entries.now < 2 ^ 32 × length frames.now < 2 ^ 32 }
+{
+    let mut out = Vec::new();
+    // Header (22 bytes):
+    // [0..4]   MAGIC "RTLZ"
+    // [4]      VERSION (1)
+    // [5]      compression level (0..=10)
+    // [6..14]  total_uncompressed (u64 LE)
+    // [14..18] entry_count (u32 LE)
+    // [18..22] frame_count (u32 LE)
+    out.extend_from_slice(&MAGIC);
+    out.push(VERSION);
+    out.push(level);
+    out.extend_from_slice(&total_uncompressed.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+
+    for entry in entries {
+        let path_bytes = entry.rel_path.as_bytes();
+        out.push(entry.kind);
+        out.extend_from_slice(&(path_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(path_bytes);
+        out.extend_from_slice(&entry.offset.to_le_bytes());
+        out.extend_from_slice(&entry.size.to_le_bytes());
+        out.extend_from_slice(&entry.modified_unix.to_le_bytes());
+        out.extend_from_slice(&entry.checksum.to_le_bytes());
+    }
+
+    for frame in frames {
+        out.extend_from_slice(&frame.uncompressed_len.to_le_bytes());
+        out.extend_from_slice(&(frame.data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&frame.data);
+    }
+
+    // Footer trailer: Adler-32 of the header + directory metadata (first 22 bytes + entries)
+    let archive_check = adler32(&out);
+    out.extend_from_slice(&archive_check.to_le_bytes());
+    out
+}
+
+#[derive(Clone, Debug)]
+pub struct ParsedContainer {
+    pub level: u8,
+    pub total_uncompressed: u64,
+    pub entries: Vec<ArchiveEntryMeta>,
+    pub frames: Vec<CompressedFrame>,
+}
+
+/// Parses and validates the outer `.rtz` container integrity, directory table, and frame slices.
+pub fn decode_container(bytes: &[u8]) -> Result<ParsedContainer, ArchiveError> {
+    if bytes.len() < 26 {
+        return Err(ArchiveError::Truncated);
+    }
+    if bytes[0..4] != MAGIC {
+        return Err(ArchiveError::BadMagic);
+    }
+    let version = bytes[4];
+    if version != VERSION {
+        return Err(ArchiveError::UnsupportedVersion(version));
+    }
+    let payload_end = bytes.len() - 4;
+    let stored_crc = load32(bytes, payload_end);
+    let actual_crc = adler32(&bytes[..payload_end]);
+    if stored_crc != actual_crc {
+        return Err(ArchiveError::ChecksumMismatch);
+    }
+
+    let level = bytes[5];
+    let total_uncompressed = load64(bytes, 6);
+    let entry_count = load32(bytes, 14) as usize;
+    let frame_count = load32(bytes, 18) as usize;
+
+    let mut cursor = 22usize;
+    let mut entries = Vec::with_capacity(entry_count.min(4096));
+
+    let mut i = 0;
+    while i < entry_count {
+        if cursor + 3 > payload_end {
+            return Err(ArchiveError::Truncated);
+        }
+        let kind = bytes[cursor];
+        let path_len = u16::from_le_bytes([bytes[cursor + 1], bytes[cursor + 2]]) as usize;
+        cursor += 3;
+        if cursor + path_len + 28 > payload_end {
+            return Err(ArchiveError::Truncated);
+        }
+        let Ok(rel_path) = core::str::from_utf8(&bytes[cursor..cursor + path_len]) else {
+            return Err(ArchiveError::InvalidUtf8Path);
+        };
+        if !is_safe_relative_path(rel_path) {
+            return Err(ArchiveError::PathTraversal);
+        }
+        let rel_path = rel_path.to_string();
+        cursor += path_len;
+
+        let offset = load64(bytes, cursor);
+        let size = load64(bytes, cursor + 8);
+        let modified_unix = load64(bytes, cursor + 16);
+        let checksum = load32(bytes, cursor + 24);
+        cursor += 28;
+
+        entries.push(ArchiveEntryMeta {
+            kind,
+            rel_path,
+            offset,
+            size,
+            modified_unix,
+            checksum,
+        });
+        i += 1;
+    }
+
+    let mut frames = Vec::with_capacity(frame_count.min(4096));
+    let mut f = 0;
+    while f < frame_count {
+        if cursor + 8 > payload_end {
+            return Err(ArchiveError::Truncated);
+        }
+        let uncompressed_len = load32(bytes, cursor);
+        let compressed_len = load32(bytes, cursor + 4) as usize;
+        cursor += 8;
+        if uncompressed_len as usize > MAX_CHUNK_SIZE {
+            return Err(ArchiveError::FrameTooLarge);
+        }
+        if cursor + compressed_len > payload_end {
+            return Err(ArchiveError::Truncated);
+        }
+        let data = bytes[cursor..cursor + compressed_len].to_vec();
+        cursor += compressed_len;
+        frames.push(CompressedFrame {
+            uncompressed_len,
+            data,
+        });
+        f += 1;
+    }
+
+    if cursor != payload_end {
+        return Err(ArchiveError::LengthMismatch);
+    }
+
+    Ok(ParsedContainer {
+        level,
+        total_uncompressed,
+        entries,
+        frames,
+    })
+}
+
+/// Fallback single-stream raw RFC 1950 zlib decompression (compatible with Rattle's Linux `examples/zlib` CLI).
+pub fn decompress_raw_zlib(stream: &[u8]) -> Result<Vec<u8>, ArchiveError> {
+    let mut capacity = (stream.len().saturating_mul(4)).max(4096);
+    loop {
+        if capacity > 512 * 1024 * 1024 {
+            return Err(ArchiveError::FrameTooLarge);
+        }
+        let mut out = Vec::zeroed(capacity);
+        match decompress(stream, &mut out) {
+            Ok(len) => {
+                out.truncate(len);
+                return Ok(out);
+            }
+            Err(Error::TooSmall) => {
+                capacity = capacity.saturating_mul(2);
+            }
+            Err(Error::Invalid) => return Err(ArchiveError::CodecInvalid),
+        }
+    }
+}

@@ -1,0 +1,19 @@
+Rata (Rattle Compressor for Windows)
+Copyright 2026 soliumsite
+
+This product includes verified Rattle (.rt) source modules from the
+Rattle project (`rattle/examples/zlib` and `rattle/third_party`):
+  Copyright 2026 Anthropic PBC
+  Licensed under the Apache License, Version 2.0
+  Source: https://github.com/anthropics/rattle
+
+Third-party algorithm derivations included within `rattle_engine/third_party`
+and `rattle_engine/examples/zlib/blocks/src/third_party`:
+  - adler2 (`rattle_engine/third_party/adler2`): 0BSD / MIT / Apache-2.0 (Jonas Schievink, modded by Anthropic)
+  - fdeflate (`rattle_engine/third_party/fdeflate`): MIT / Apache-2.0 (The image-rs Developers, modded by Anthropic)
+  - image-webp (`rattle_engine/third_party/image-webp`): MIT / Apache-2.0
+  - libdeflate (`rattle_engine/third_party/libdeflate`): MIT (Eric Biggers, modded by Anthropic)
+  - zlib (`rattle_engine/third_party/zlib`): Zlib License (Jean-loup Gailly and Mark Adler)
+  - zlib-ng (`rattle_engine/third_party/zlib-ng`): Zlib License
+  - zopfli (`rattle_engine/examples/zlib/blocks/src/third_party/zopfli`): Apache-2.0 (Google Inc.)
+  - zstd (`rattle_engine/third_party/zstd`): BSD License (Meta Platforms, Inc. and affiliates, modded by Anthropic)

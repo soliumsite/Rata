@@ -1,0 +1,7 @@
+/target/
+/dist/
+/RattleZip.exe
+/_*/
+*.rtz
+*.zz
+*.zlib

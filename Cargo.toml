@@ -1,0 +1,33 @@
+[package]
+name = "rattlezip"
+version = "1.0.0"
+edition = "2024"
+authors = ["soliumsite"]
+description = "Rata (Rattle Compressor): Ultra-fast Windows file archiver & Explorer context-menu app powered by Anthropic's verified Rattle (.rt) language"
+repository = "https://github.com/soliumsite/Rata"
+homepage = "https://github.com/soliumsite/Rata"
+license = "Apache-2.0"
+keywords = ["rattle", "compression", "zlib", "windows", "archiver"]
+categories = ["compression", "command-line-utilities", "gui"]
+
+[dependencies]
+rayon = "1.10"
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+rfd = "0.15"
+winreg = "0.55"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = false
