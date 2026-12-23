@@ -1,6 +1,6 @@
 // Copyright 2026
 // Windows Explorer & Desktop Right-Click Context Menu Integration (HKCU\Software\Classes)
-// Supports both Spanish (ES) and English (EN) without requiring Administrator elevation.
+// Supports Dual Engine (Zstd Turbo + Rattle Verified + Universal .tar.zst) in ES & EN.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,7 +33,6 @@ impl UiLang {
     }
 }
 
-/// Reads persisted UI language preference from `HKCU\Software\RattleZip`, defaulting to Spanish.
 pub fn load_saved_lang() -> UiLang {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if let Ok(key) = hkcu.open_subkey(r"Software\RattleZip") {
@@ -46,7 +45,6 @@ pub fn load_saved_lang() -> UiLang {
     UiLang::Es
 }
 
-/// Saves UI language preference in `HKCU\Software\RattleZip`.
 pub fn save_lang(lang: UiLang) {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if let Ok((key, _)) = hkcu.create_subkey(r"Software\RattleZip") {
@@ -54,7 +52,6 @@ pub fn save_lang(lang: UiLang) {
     }
 }
 
-/// Checks whether the Rattle right-click context menu is currently installed for the user.
 pub fn is_context_menu_installed() -> bool {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     hkcu.open_subkey(r"Software\Classes\*\shell\RattleZip.Compress")
@@ -64,7 +61,6 @@ pub fn is_context_menu_installed() -> bool {
             .is_ok()
 }
 
-/// Returns the exe path currently registered in the right-click context menu, if any.
 pub fn registered_exe_path() -> Option<String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let key = hkcu
@@ -78,8 +74,6 @@ pub fn install_context_menu(exe_path: &Path) -> Result<(), String> {
     install_context_menu_with_lang(exe_path, load_saved_lang())
 }
 
-/// Registers Rattle Compressor in the Windows Desktop & File Explorer right-click context menu
-/// in the selected language (`UiLang::Es` or `UiLang::En`).
 pub fn install_context_menu_with_lang(exe_path: &Path, lang: UiLang) -> Result<(), String> {
     save_lang(lang);
     let exe = exe_path
@@ -94,40 +88,43 @@ pub fn install_context_menu_with_lang(exe_path: &Path, lang: UiLang) -> Result<(
     let lflag = format!("--lang {}", lang.code());
 
     let (
-        lbl_comp,
-        lbl_comp_max,
+        lbl_comp_zstd,
+        lbl_comp_ultra,
+        lbl_comp_rattle,
         lbl_comp_dir,
+        lbl_comp_dir_tarzst,
         lbl_open_app,
         lbl_archive_type,
         lbl_ext_here,
         lbl_ext_folder,
         lbl_inspect,
-        lbl_ext_zlib,
         lbl_sendto,
     ) = match lang {
         UiLang::Es => (
-            "Comprimir con Rattle (.rtz)",
-            "Comprimir con Rattle (Máxima eficiencia Nivel 10)",
-            "Comprimir carpeta con Rattle (.rtz)",
-            "Abrir Rattle Compressor",
-            "Archivo Comprimido Rattle (.rtz)",
-            "Extraer aquí con Rattle",
-            "Extraer en carpeta con Rattle",
-            "Inspeccionar en Rattle Compressor",
-            "Descomprimir flujo Zlib con Rattle",
-            "Comprimir juntos con Rattle (.rtz).lnk",
+            "Comprimir con Rata — Zstd Turbo (.rtz)",
+            "Comprimir con Rata — Zstd Ultra (.rtz)",
+            "Comprimir con Rata — Rattle Verificado (.rtz)",
+            "Comprimir carpeta con Rata — Zstd Turbo (.rtz)",
+            "Comprimir carpeta con Rata — Universal (.tar.zst)",
+            "Abrir Rata Compressor",
+            "Archivo Comprimido Rata (.rtz)",
+            "Extraer aquí con Rata",
+            "Extraer en carpeta con Rata",
+            "Inspeccionar en Rata Compressor",
+            "Comprimir juntos con Rata (Zstd .rtz).lnk",
         ),
         UiLang::En => (
-            "Compress with Rattle (.rtz)",
-            "Compress with Rattle (Max Efficiency Level 10)",
-            "Compress folder with Rattle (.rtz)",
-            "Open Rattle Compressor",
-            "Rattle Compressed Archive (.rtz)",
-            "Extract here with Rattle",
-            "Extract to folder with Rattle",
-            "Inspect in Rattle Compressor",
-            "Decompress Zlib stream with Rattle",
-            "Compress together with Rattle (.rtz).lnk",
+            "Compress with Rata — Zstd Turbo (.rtz)",
+            "Compress with Rata — Zstd Ultra (.rtz)",
+            "Compress with Rata — Rattle Verified (.rtz)",
+            "Compress folder with Rata — Zstd Turbo (.rtz)",
+            "Compress folder with Rata — Universal (.tar.zst)",
+            "Open Rata Compressor",
+            "Rata Compressed Archive (.rtz)",
+            "Extract here with Rata",
+            "Extract to folder with Rata",
+            "Inspect in Rata Compressor",
+            "Compress together with Rata (Zstd .rtz).lnk",
         ),
     };
 
@@ -136,33 +133,57 @@ pub fn install_context_menu_with_lang(exe_path: &Path, lang: UiLang) -> Result<(
         .create_subkey(r"Software\Classes")
         .map_err(|e| format!("Failed opening HKCU\\Software\\Classes: {e}"))?;
 
+    let not_archive_filter =
+        "NOT System.FileExtension:=\".rtz\" AND NOT System.FileExtension:=\".zst\" AND NOT System.FileExtension:=\".tzst\"";
+
+    // 1. File verbs: Zstd Turbo (Level 1 default), Zstd Ultra (Level 15), and Rattle Verified (Level 1)
     create_shell_verb(
         &classes,
         r"*\shell\RattleZip.Compress",
-        lbl_comp,
+        lbl_comp_zstd,
         &icon_spec,
-        &format!("\"{exe_str}\" --context-compress 1 {lflag} \"%1\""),
-        Some("NOT System.FileExtension:=\".rtz\""),
+        &format!("\"{exe_str}\" --context-compress zstd 1 {lflag} \"%1\""),
+        Some(not_archive_filter),
     )?;
 
     create_shell_verb(
         &classes,
         r"*\shell\RattleZip.CompressMax",
-        lbl_comp_max,
+        lbl_comp_ultra,
         &icon_spec,
-        &format!("\"{exe_str}\" --context-compress 10 {lflag} \"%1\""),
-        Some("NOT System.FileExtension:=\".rtz\""),
+        &format!("\"{exe_str}\" --context-compress zstd 15 {lflag} \"%1\""),
+        Some(not_archive_filter),
     )?;
 
+    create_shell_verb(
+        &classes,
+        r"*\shell\RattleZip.CompressRattle",
+        lbl_comp_rattle,
+        &icon_spec,
+        &format!("\"{exe_str}\" --context-compress rattle 1 {lflag} \"%1\""),
+        Some(not_archive_filter),
+    )?;
+
+    // 2. Folder verbs: Zstd Turbo (.rtz) & Universal (.tar.zst)
     create_shell_verb(
         &classes,
         r"Directory\shell\RattleZip.CompressDir",
         lbl_comp_dir,
         &icon_spec,
-        &format!("\"{exe_str}\" --context-compress 1 {lflag} \"%1\""),
+        &format!("\"{exe_str}\" --context-compress zstd 1 {lflag} \"%1\""),
         None,
     )?;
 
+    create_shell_verb(
+        &classes,
+        r"Directory\shell\RattleZip.CompressDirTarZst",
+        lbl_comp_dir_tarzst,
+        &icon_spec,
+        &format!("\"{exe_str}\" --context-compress tarzst 3 {lflag} \"%1\""),
+        None,
+    )?;
+
+    // 3. Desktop / Folder background verb
     create_shell_verb(
         &classes,
         r"Directory\Background\shell\RattleZip.Open",
@@ -172,6 +193,7 @@ pub fn install_context_menu_with_lang(exe_path: &Path, lang: UiLang) -> Result<(
         None,
     )?;
 
+    // 4. `.rtz` association
     let (ext_key, _) = classes
         .create_subkey(".rtz")
         .map_err(|e| format!("Error registering .rtz: {e}"))?;
@@ -220,13 +242,27 @@ pub fn install_context_menu_with_lang(exe_path: &Path, lang: UiLang) -> Result<(
         )?;
     }
 
-    for zext in [r"SystemFileAssociations\.zz", r"SystemFileAssociations\.zlib"] {
+    // 5. Also add extraction options on `.zst`, `.tzst`, `.zz`, `.zlib`
+    for zext in [
+        r"SystemFileAssociations\.zst",
+        r"SystemFileAssociations\.tzst",
+        r"SystemFileAssociations\.zz",
+        r"SystemFileAssociations\.zlib",
+    ] {
         create_shell_verb(
             &classes,
             &format!(r"{zext}\shell\RattleZip.ExtractHere"),
-            lbl_ext_zlib,
+            lbl_ext_here,
             &icon_spec,
             &format!("\"{exe_str}\" --context-extract-here {lflag} \"%1\""),
+            None,
+        )?;
+        create_shell_verb(
+            &classes,
+            &format!(r"{zext}\shell\RattleZip.ExtractFolder"),
+            lbl_ext_folder,
+            &icon_spec,
+            &format!("\"{exe_str}\" --context-extract-folder {lflag} \"%1\""),
             None,
         )?;
     }
@@ -238,7 +274,6 @@ pub fn install_context_menu_with_lang(exe_path: &Path, lang: UiLang) -> Result<(
     Ok(())
 }
 
-/// Removes all Rattle right-click context menu entries from `HKCU\Software\Classes` and `SendTo`.
 pub fn uninstall_context_menu() -> Result<(), String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if let Ok(classes) =
@@ -247,13 +282,21 @@ pub fn uninstall_context_menu() -> Result<(), String> {
         let subkeys_to_remove = [
             r"*\shell\RattleZip.Compress",
             r"*\shell\RattleZip.CompressMax",
+            r"*\shell\RattleZip.CompressRattle",
             r"Directory\shell\RattleZip.CompressDir",
+            r"Directory\shell\RattleZip.CompressDirTarZst",
             r"Directory\Background\shell\RattleZip.Open",
             r"SystemFileAssociations\.rtz\shell\RattleZip.ExtractHere",
             r"SystemFileAssociations\.rtz\shell\RattleZip.ExtractFolder",
             r"SystemFileAssociations\.rtz\shell\open",
+            r"SystemFileAssociations\.zst\shell\RattleZip.ExtractHere",
+            r"SystemFileAssociations\.zst\shell\RattleZip.ExtractFolder",
+            r"SystemFileAssociations\.tzst\shell\RattleZip.ExtractHere",
+            r"SystemFileAssociations\.tzst\shell\RattleZip.ExtractFolder",
             r"SystemFileAssociations\.zz\shell\RattleZip.ExtractHere",
+            r"SystemFileAssociations\.zz\shell\RattleZip.ExtractFolder",
             r"SystemFileAssociations\.zlib\shell\RattleZip.ExtractHere",
+            r"SystemFileAssociations\.zlib\shell\RattleZip.ExtractFolder",
             PROG_ID,
             ".rtz",
         ];
@@ -314,6 +357,8 @@ fn remove_sendto_shortcuts() {
         for name in [
             "Comprimir juntos con Rattle (.rtz).lnk",
             "Compress together with Rattle (.rtz).lnk",
+            "Comprimir juntos con Rata (Zstd .rtz).lnk",
+            "Compress together with Rata (Zstd .rtz).lnk",
         ] {
             let _ = std::fs::remove_file(dir.join(name));
         }
@@ -331,7 +376,7 @@ fn create_sendto_shortcut(exe_str: &str, lnk_name: &str, lflag: &str) -> Result<
         "$ws = New-Object -ComObject WScript.Shell; \
          $s = $ws.CreateShortcut('{lnk_escaped}'); \
          $s.TargetPath = '{exe_escaped}'; \
-         $s.Arguments = '--context-compress 1 {lflag}'; \
+         $s.Arguments = '--context-compress zstd 1 {lflag}'; \
          $s.IconLocation = '{exe_escaped},0'; \
          $s.Save()"
     );
@@ -341,7 +386,6 @@ fn create_sendto_shortcut(exe_str: &str, lnk_name: &str, lflag: &str) -> Result<
     Ok(())
 }
 
-/// Calls Win32 `SHChangeNotify` so Desktop and File Explorer refresh context menus & icons immediately.
 pub fn notify_shell_associations_changed() {
     unsafe {
         use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};

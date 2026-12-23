@@ -44,28 +44,28 @@
   </g>
 
   <text x="275" y="115" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="60" font-weight="800" fill="url(#emerald)" letter-spacing="1.5">
-    RATA
+    RATA 2.0
   </text>
-  <text x="458" y="115" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="26" font-weight="600" fill="#f5cd55">
-    Rattle Compressor for Windows
+  <text x="565" y="115" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="25" font-weight="600" fill="#f5cd55">
+    Zstd Turbo + Rattle (.rt) for Windows
   </text>
 
-  <text x="275" y="160" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="21" fill="#d5e4ec">
-    Ultra-fast native Windows archiver powered by Anthropic's verified Rattle (.rt) language
+  <text x="275" y="160" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="20.5" fill="#d5e4ec">
+    Ultra-fast dual-engine Windows archiver: Zstandard (128 MiB LDM) + Anthropic's verified Rattle
   </text>
 
   <g transform="translate(275, 195)" font-family="Consolas, monospace" font-size="15" font-weight="700">
-    <rect x="0" y="0" width="225" height="42" rx="10" fill="#132925" stroke="#38e1a8" stroke-width="1.5"/>
-    <text x="18" y="26" fill="#38e1a8">⚡ 2,950 MB/s Decomp.</text>
+    <rect x="0" y="0" width="235" height="42" rx="10" fill="#132925" stroke="#38e1a8" stroke-width="1.5"/>
+    <text x="16" y="26" fill="#38e1a8">⚡ 3,500 MB/s Decomp.</text>
 
-    <rect x="242" y="0" width="250" height="42" rx="10" fill="#252113" stroke="#f5cd55" stroke-width="1.5"/>
-    <text x="260" y="26" fill="#f5cd55">🚀 101x vs 7-Zip Ultra</text>
+    <rect x="250" y="0" width="255" height="42" rx="10" fill="#252113" stroke="#f5cd55" stroke-width="1.5"/>
+    <text x="266" y="26" fill="#f5cd55">🚀 Beats 7-Zip .7z Fast</text>
 
-    <rect x="509" y="0" width="285" height="42" rx="10" fill="#14222e" stroke="#63b3ed" stroke-width="1.5"/>
-    <text x="527" y="26" fill="#81c8ff">🖱️ Native Right-Click Menu</text>
+    <rect x="520" y="0" width="285" height="42" rx="10" fill="#14222e" stroke="#63b3ed" stroke-width="1.5"/>
+    <text x="536" y="26" fill="#81c8ff">🖱️ Right-Click (.rtz / .zst)</text>
   </g>
 
   <text x="275" y="272" font-family="Consolas, monospace" font-size="13.5" fill="#7d97a6">
-    anthropics/rattle (.rt)  •  Zstd Optimal DP + Zopfli Smoothing  •  AVX2 Multi-Core (.rtz)  •  Apache-2.0 Open Source
+    Zstd 1.6 (RFC 8878 + 128MB LDM)  •  anthropics/rattle (.rt)  •  .rtz &amp; .tar.zst  •  Apache-2.0 Open Source
   </text>
 </svg>

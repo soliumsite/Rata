@@ -1,9 +1,10 @@
 // Copyright 2026
 // SPDX-License-Identifier: Apache-2.0
 
-//! Rattle Solid Parallel Archive Container (.rtz) written in Rattle (.rt).
-//! Packs single files, multiple files, and directory trees into solid chunks
-//! compressed and verified with Rattle's `zip` (RFC 1950) and `checksum` (Adler-32) crates.
+//! Rattle Solid Parallel Archive Container (.rtz v2) written in Rattle (.rt).
+//! Supports dual compression codecs inside the verified Rattle framing & Adler-32 container:
+//!   - `CODEC_RATTLE_ZLIB` (0): Anthropic's formally verified Rattle `zip` (RFC 1950) engine (levels 0..=10)
+//!   - `CODEC_ZSTD`        (1): Zstandard (RFC 8878) FSE + multi-MiB window engine (levels 1..=22)
 
 #![total]
 
@@ -13,15 +14,23 @@ use zip::{Error, compress, compress_bound, decompress};
 
 ghost { use Rattle.format.specs.Zlib as twin };
 
-/// Magic header for Rattle Solid Parallel Archives: "RTLZ" + version 1.
+/// Magic header for Rattle Solid Parallel Archives: "RTLZ".
 pub const MAGIC: [u8; 4] = [b'R', b'T', b'L', b'Z'];
-pub const VERSION: u8 = 1;
+pub const VERSION_V1: u8 = 1;
+pub const VERSION_V2: u8 = 2;
 
-/// Default solid chunk size: 2 MiB L3-cache-resident parallel Rattle block for maximum multi-core speed.
+/// Bit 7 in header byte [5] distinguishes Zstd Turbo (`1`) from Rattle Verified Zlib (`0`)
+/// while remaining 100% backward-compatible with v1 archives (where levels 0..=10 had bit 7 == 0).
+pub const CODEC_FLAG_ZSTD: u8 = 0x80;
+pub const CODEC_RATTLE_ZLIB: u8 = 0;
+pub const CODEC_ZSTD: u8 = 1;
+
+/// Default solid chunk size for Rattle Zlib (2 MiB L3-cache-friendly) and Zstd (4 MiB long-range window).
 pub const DEFAULT_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+pub const ZSTD_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 
-/// Maximum allowed single chunk size during decode (64 MiB safety cap).
-pub const MAX_CHUNK_SIZE: usize = 64 * 1024 * 1024;
+/// Maximum allowed single frame size during decode (1 GiB safety cap for 128 MiB LDM super-frames).
+pub const MAX_CHUNK_SIZE: usize = 1024 * 1024 * 1024;
 
 pub const ENTRY_FILE: u8 = 0;
 pub const ENTRY_DIR: u8 = 1;
@@ -56,6 +65,25 @@ pub enum ArchiveError {
     LengthMismatch,
 }
 
+/// Encodes `(codec, level)` into header byte [5].
+pub fn pack_codec_level(codec: u8, level: u8) -> u8 {
+    let clamped = level & 0x7f;
+    if codec == CODEC_ZSTD {
+        CODEC_FLAG_ZSTD | clamped
+    } else {
+        clamped
+    }
+}
+
+/// Decodes header byte [5] into `(codec, level)`.
+pub fn unpack_codec_level(packed: u8) -> (u8, u8) {
+    if (packed & CODEC_FLAG_ZSTD) != 0 {
+        (CODEC_ZSTD, packed & 0x7f)
+    } else {
+        (CODEC_RATTLE_ZLIB, packed & 0x7f)
+    }
+}
+
 /// Compresses a single solid chunk at `level` (0..=10) using Rattle's verified `zip::compress`.
 pub fn compress_chunk(chunk: &[u8], level: u8) -> CompressedFrame
     requires { 2 * length chunk.now < 2 ^ usize_bits }
@@ -71,7 +99,7 @@ pub fn compress_chunk(chunk: &[u8], level: u8) -> CompressedFrame
     }
 }
 
-/// Decompresses a single solid chunk using Rattle's verified `zip::decompress` (1.5x libdeflate speed).
+/// Decompresses a single Rattle Zlib solid chunk using Rattle's verified `zip::decompress`.
 pub fn decompress_chunk(frame: &CompressedFrame) -> Result<Vec<u8>, ArchiveError>
     ensures {
         elim result [
@@ -121,7 +149,8 @@ pub fn is_safe_relative_path(path: &str) -> bool {
 }
 
 /// Serializes the `.rtz` archive header, metadata directory, and compressed parallel frames into bytes.
-pub fn encode_container(
+pub fn encode_container_with_codec(
+    codec: u8,
     level: u8,
     total_uncompressed: u64,
     entries: &[ArchiveEntryMeta],
@@ -130,16 +159,14 @@ pub fn encode_container(
     requires { length entries.now < 2 ^ 32 × length frames.now < 2 ^ 32 }
 {
     let mut out = Vec::new();
-    // Header (22 bytes):
-    // [0..4]   MAGIC "RTLZ"
-    // [4]      VERSION (1)
-    // [5]      compression level (0..=10)
-    // [6..14]  total_uncompressed (u64 LE)
-    // [14..18] entry_count (u32 LE)
-    // [18..22] frame_count (u32 LE)
+    let ver = if codec == CODEC_ZSTD {
+        VERSION_V2
+    } else {
+        VERSION_V1
+    };
     out.extend_from_slice(&MAGIC);
-    out.push(VERSION);
-    out.push(level);
+    out.push(ver);
+    out.push(pack_codec_level(codec, level));
     out.extend_from_slice(&total_uncompressed.to_le_bytes());
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     out.extend_from_slice(&(frames.len() as u32).to_le_bytes());
@@ -161,21 +188,30 @@ pub fn encode_container(
         out.extend_from_slice(&frame.data);
     }
 
-    // Footer trailer: Adler-32 of the header + directory metadata (first 22 bytes + entries)
     let archive_check = adler32(&out);
     out.extend_from_slice(&archive_check.to_le_bytes());
     out
 }
 
+pub fn encode_container(
+    level: u8,
+    total_uncompressed: u64,
+    entries: &[ArchiveEntryMeta],
+    frames: &[CompressedFrame],
+) -> Vec<u8> {
+    encode_container_with_codec(CODEC_RATTLE_ZLIB, level, total_uncompressed, entries, frames)
+}
+
 #[derive(Clone, Debug)]
 pub struct ParsedContainer {
+    pub codec: u8,
     pub level: u8,
     pub total_uncompressed: u64,
     pub entries: Vec<ArchiveEntryMeta>,
     pub frames: Vec<CompressedFrame>,
 }
 
-/// Parses and validates the outer `.rtz` container integrity, directory table, and frame slices.
+/// Parses and validates the outer `.rtz` container integrity (v1 & v2), directory table, and frame slices.
 pub fn decode_container(bytes: &[u8]) -> Result<ParsedContainer, ArchiveError> {
     if bytes.len() < 26 {
         return Err(ArchiveError::Truncated);
@@ -184,7 +220,7 @@ pub fn decode_container(bytes: &[u8]) -> Result<ParsedContainer, ArchiveError> {
         return Err(ArchiveError::BadMagic);
     }
     let version = bytes[4];
-    if version != VERSION {
+    if version != VERSION_V1 && version != VERSION_V2 {
         return Err(ArchiveError::UnsupportedVersion(version));
     }
     let payload_end = bytes.len() - 4;
@@ -194,7 +230,7 @@ pub fn decode_container(bytes: &[u8]) -> Result<ParsedContainer, ArchiveError> {
         return Err(ArchiveError::ChecksumMismatch);
     }
 
-    let level = bytes[5];
+    let (codec, level) = unpack_codec_level(bytes[5]);
     let total_uncompressed = load64(bytes, 6);
     let entry_count = load32(bytes, 14) as usize;
     let frame_count = load32(bytes, 18) as usize;
@@ -268,6 +304,7 @@ pub fn decode_container(bytes: &[u8]) -> Result<ParsedContainer, ArchiveError> {
     }
 
     Ok(ParsedContainer {
+        codec,
         level,
         total_uncompressed,
         entries,
@@ -275,7 +312,7 @@ pub fn decode_container(bytes: &[u8]) -> Result<ParsedContainer, ArchiveError> {
     })
 }
 
-/// Fallback single-stream raw RFC 1950 zlib decompression (compatible with Rattle's Linux `examples/zlib` CLI).
+/// Fallback single-stream raw RFC 1950 zlib decompression.
 pub fn decompress_raw_zlib(stream: &[u8]) -> Result<Vec<u8>, ArchiveError> {
     let mut capacity = (stream.len().saturating_mul(4)).max(4096);
     loop {

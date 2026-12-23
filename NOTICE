@@ -1,4 +1,4 @@
-Rata (Rattle Compressor for Windows)
+Rata (Rattle & Zstd Compressor for Windows)
 Copyright 2026 soliumsite
 
 This product includes verified Rattle (.rt) source modules from the
@@ -6,6 +6,10 @@ Rattle project (`rattle/examples/zlib` and `rattle/third_party`):
   Copyright 2026 Anthropic PBC
   Licensed under the Apache License, Version 2.0
   Source: https://github.com/anthropics/rattle
+
+This product statically links Zstandard (`libzstd` via `zstd-rs`) and `tar-rs`:
+  - Zstandard (`facebook/zstd`): BSD License (Copyright Meta Platforms, Inc. and affiliates)
+  - tar-rs (`alexcrichton/tar-rs`): MIT / Apache-2.0
 
 Third-party algorithm derivations included within `rattle_engine/third_party`
 and `rattle_engine/examples/zlib/blocks/src/third_party`:

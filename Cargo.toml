@@ -1,17 +1,19 @@
 [package]
 name = "rattlezip"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2024"
 authors = ["soliumsite"]
-description = "Rata (Rattle Compressor): Ultra-fast Windows file archiver & Explorer context-menu app powered by Anthropic's verified Rattle (.rt) language"
+description = "Rata (Rattle & Zstd Compressor): Ultra-fast Windows file archiver & Explorer context-menu app powered by Anthropic's verified Rattle (.rt) language and Zstandard"
 repository = "https://github.com/soliumsite/Rata"
 homepage = "https://github.com/soliumsite/Rata"
 license = "Apache-2.0"
-keywords = ["rattle", "compression", "zlib", "windows", "archiver"]
+keywords = ["rattle", "zstd", "compression", "windows", "archiver"]
 categories = ["compression", "command-line-utilities", "gui"]
 
 [dependencies]
 rayon = "1.10"
+zstd = { version = "0.13", default-features = false, features = ["zstdmt"] }
+tar = "0.4"
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
 rfd = "0.15"
 winreg = "0.55"

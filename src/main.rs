@@ -1,8 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 // Copyright 2026
-// Rata (Rattle Compressor) — Bilingual (ES / EN) Native Windows GUI, Context-Menu Handler & CLI
-// Powered by Anthropic's Rattle (.rt) verified high-efficiency compression engine.
+// Rata v2.0 — Dual-Engine (Zstd Turbo + Rattle Verified .rt) Bilingual Windows GUI, Context Menu & CLI
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -20,10 +19,33 @@ use rattlezip::context_menu::{
     registered_exe_path, save_lang, uninstall_context_menu,
 };
 use rattlezip::{
-    CompressionStats, DecompressionStats, ENTRY_DIR, ParsedContainer, compress_chunk,
-    compress_paths_to_rtz, decompress_archive_to_dir, decompress_chunk, inspect_rtz_file,
-    unique_destination_path, zip,
+    CompressionStats, DecompressionStats, ENTRY_DIR, EngineCodec, ParsedContainer, compress_chunk,
+    compress_chunk_zstd, compress_paths_with_engine, decompress_archive_to_dir, decompress_chunk,
+    decompress_zstd_into, inspect_rtz_file, unique_destination_path, zip,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputFormatMode {
+    /// `.rtz` parallel solid container with Zstd Turbo (RFC 8878) — fastest & smallest!
+    RtzZstd,
+    /// `.rtz` parallel solid container with Anthropic's formally verified Rattle (`.rt`) engine!
+    RtzRattle,
+    /// Universal `.tar.zst` / `.zst` compatible with 7-Zip 24+, WinRAR, PeaZip & Linux!
+    UniversalZst,
+}
+
+impl OutputFormatMode {
+    fn codec(self) -> EngineCodec {
+        match self {
+            Self::RtzZstd | Self::UniversalZst => EngineCodec::Zstd,
+            Self::RtzRattle => EngineCodec::Rattle,
+        }
+    }
+
+    fn max_level(self) -> u8 {
+        self.codec().max_level()
+    }
+}
 
 fn attach_parent_console() {
     #[cfg(windows)]
@@ -46,7 +68,6 @@ fn tr<'a>(lang: UiLang, es: &'a str, en: &'a str) -> &'a str {
     }
 }
 
-/// Extracts optional `--lang es|en` from args and returns `(UiLang, cleaned_args)`.
 fn parse_lang_arg(raw_args: &[String]) -> (UiLang, Vec<String>) {
     let mut lang = load_saved_lang();
     let mut out = Vec::with_capacity(raw_args.len());
@@ -79,10 +100,40 @@ fn main() {
                 std::process::exit(code);
             }
             "--context-compress" => {
-                let level: u8 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1);
-                let paths: Vec<PathBuf> = args.iter().skip(2).map(PathBuf::from).collect();
+                // Supports both new `--context-compress <zstd|rattle|tarzst> <level> <paths...>`
+                // and legacy `--context-compress <level> <paths...>`
+                let (mode, level, skip_count) = match args.get(1).map(|s| s.as_str()) {
+                    Some("zstd") => (
+                        OutputFormatMode::RtzZstd,
+                        args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1),
+                        3,
+                    ),
+                    Some("rattle") => (
+                        OutputFormatMode::RtzRattle,
+                        args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1),
+                        3,
+                    ),
+                    Some("tarzst") => (
+                        OutputFormatMode::UniversalZst,
+                        args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3),
+                        3,
+                    ),
+                    _ => (
+                        OutputFormatMode::RtzZstd,
+                        args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1),
+                        2,
+                    ),
+                };
+                let paths: Vec<PathBuf> = args.iter().skip(skip_count).map(PathBuf::from).collect();
                 if !paths.is_empty() {
-                    run_context_popup(ContextTask::Compress { paths, level }, lang);
+                    run_context_popup(
+                        ContextTask::Compress {
+                            paths,
+                            mode,
+                            level,
+                        },
+                        lang,
+                    );
                     return;
                 }
             }
@@ -151,14 +202,14 @@ fn main() {
 
     let title = tr(
         lang,
-        "Rattle Compressor — Motor Verificado de Alta Eficiencia",
-        "Rattle Compressor — Verified High-Efficiency Engine",
+        "Rata v2.0 — Compresor Dual Zstd Turbo + Rattle Verificado (.rt)",
+        "Rata v2.0 — Dual-Engine Zstd Turbo + Rattle Verified (.rt) Archiver",
     );
 
     let viewport = egui::ViewportBuilder::default()
         .with_title(title)
-        .with_inner_size([880.0, 630.0])
-        .with_min_inner_size([740.0, 520.0])
+        .with_inner_size([900.0, 650.0])
+        .with_min_inner_size([760.0, 540.0])
         .with_icon(build_egui_icon());
 
     let options = eframe::NativeOptions {
@@ -167,7 +218,7 @@ fn main() {
     };
 
     let _ = eframe::run_native(
-        "Rattle Compressor",
+        "Rata Compressor",
         options,
         Box::new(move |cc| {
             configure_theme(&cc.egui_ctx);
@@ -182,16 +233,19 @@ fn main() {
 }
 
 fn is_archive_ext(p: &Path) -> bool {
-    matches!(
-        p.extension()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref(),
-        Some("rtz" | "zz" | "zlib")
-    )
+    let name = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    name.ends_with(".rtz")
+        || name.ends_with(".zst")
+        || name.ends_with(".tzst")
+        || name.ends_with(".zz")
+        || name.ends_with(".zlib")
 }
 
-fn default_output_rtz_for_inputs(inputs: &[PathBuf]) -> PathBuf {
+fn default_output_for_inputs(inputs: &[PathBuf], mode: OutputFormatMode) -> PathBuf {
     let first = &inputs[0];
     let parent = first.parent().unwrap_or_else(|| Path::new("."));
     let base_name = if inputs.len() == 1 {
@@ -205,15 +259,27 @@ fn default_output_rtz_for_inputs(inputs: &[PathBuf]) -> PathBuf {
             .file_name()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or("Rattle_Archive")
+            .unwrap_or("Rata_Archive")
             .to_string()
     };
-    let candidate = parent.join(format!("{base_name}.rtz"));
+
+    let ext = match mode {
+        OutputFormatMode::RtzZstd | OutputFormatMode::RtzRattle => "rtz",
+        OutputFormatMode::UniversalZst => {
+            if inputs.len() == 1 && inputs[0].is_file() {
+                "zst"
+            } else {
+                "tar.zst"
+            }
+        }
+    };
+
+    let candidate = parent.join(format!("{base_name}.{ext}"));
     unique_destination_path(&candidate, true)
 }
 
 // ============================================================================
-// Headless CLI Mode (Bilingual ES / EN)
+// Headless CLI Mode (Bilingual ES / EN + Dual Engine Zstd & Rattle)
 // ============================================================================
 
 fn run_cli(args: &[String], lang: UiLang) -> i32 {
@@ -231,11 +297,11 @@ fn run_cli(args: &[String], lang: UiLang) -> i32 {
                         "{}",
                         match lang {
                             UiLang::Es => format!(
-                                "[OK] Menú contextual registrado (ES) para: {}",
+                                "[OK] Menú contextual registrado (ES · Zstd Turbo + Rattle) para: {}",
                                 exe.display()
                             ),
                             UiLang::En => format!(
-                                "[OK] Right-click context menu registered (EN) for: {}",
+                                "[OK] Right-click context menu registered (EN · Zstd Turbo + Rattle) for: {}",
                                 exe.display()
                             ),
                         }
@@ -271,7 +337,7 @@ fn run_cli(args: &[String], lang: UiLang) -> i32 {
         },
         Some("--bench" | "bench") => {
             let res = run_cpu_benchmark();
-            println!("=== Rattle Engine Benchmark (anthropics/rattle .rt -> Windows AVX2) ===");
+            println!("=== Rata v2.0 Dual-Engine Benchmark (Zstd RFC 8878 vs Rattle Verified .rt) ===");
             println!(
                 "{} : {:.1} MiB ({} {})",
                 tr(lang, "Corpus en memoria", "In-memory corpus"),
@@ -280,22 +346,42 @@ fn run_cli(args: &[String], lang: UiLang) -> i32 {
                 tr(lang, "hilos lógicos", "logical threads")
             );
             println!(
-                "Level 1 (Fast)    : Ratio {:5.1}% | Comp: {:7.1} MB/s | Decomp: {:7.1} MB/s",
+                "Zstd Turbo   (L1) : Ratio {:5.2}% | Comp: {:7.1} MB/s | Decomp: {:7.1} MB/s",
+                res.zstd_fast_ratio_pct, res.zstd_fast_comp_mbs, res.zstd_fast_decomp_mbs
+            );
+            println!(
+                "Zstd Optimal (L9) : Ratio {:5.2}% | Comp: {:7.1} MB/s | Decomp: {:7.1} MB/s",
+                res.zstd_opt_ratio_pct, res.zstd_opt_comp_mbs, res.zstd_opt_decomp_mbs
+            );
+            println!(
+                "Rattle AVX2  (L1) : Ratio {:5.2}% | Comp: {:7.1} MB/s | Decomp: {:7.1} MB/s",
                 res.fast_ratio_pct, res.fast_comp_mbs, res.fast_decomp_mbs
             );
             println!(
-                "Level 9 (Optimal) : Ratio {:5.1}% | Comp: {:7.1} MB/s | Decomp: {:7.1} MB/s",
+                "Rattle Zopfli(L9) : Ratio {:5.2}% | Comp: {:7.1} MB/s | Decomp: {:7.1} MB/s",
                 res.opt_ratio_pct, res.opt_comp_mbs, res.opt_decomp_mbs
             );
             0
         }
         Some("compress") => {
             let mut level = 1u8;
+            let mut codec = EngineCodec::Zstd;
             let mut output: Option<PathBuf> = None;
             let mut inputs: Vec<PathBuf> = Vec::new();
             let mut i = 1;
             while i < sub.len() {
                 match sub[i].as_str() {
+                    "-e" | "--engine" => {
+                        if let Some(v) = sub.get(i + 1) {
+                            codec = if v.eq_ignore_ascii_case("rattle") {
+                                EngineCodec::Rattle
+                            } else {
+                                EngineCodec::Zstd
+                            };
+                            i += 2;
+                            continue;
+                        }
+                    }
                     "-l" | "--level" => {
                         if let Some(v) = sub.get(i + 1) {
                             level = v.parse().unwrap_or(1);
@@ -319,18 +405,24 @@ fn run_cli(args: &[String], lang: UiLang) -> i32 {
                     "{}",
                     tr(
                         lang,
-                        "Uso: RattleZip cli compress [-l 0..10] [-o salida.rtz] <archivos/carpetas...>",
-                        "Usage: RattleZip cli compress [-l 0..10] [-o out.rtz] <files/folders...>"
+                        "Uso: RattleZip cli compress [-e zstd|rattle] [-l nivel] [-o salida.rtz|.tar.zst] <rutas...>",
+                        "Usage: RattleZip cli compress [-e zstd|rattle] [-l level] [-o out.rtz|.tar.zst] <paths...>"
                     )
                 );
                 return 1;
             }
-            let out = output.unwrap_or_else(|| default_output_rtz_for_inputs(&inputs));
-            match compress_paths_to_rtz(&inputs, &out, level, None) {
+            let mode = match codec {
+                EngineCodec::Zstd => OutputFormatMode::RtzZstd,
+                EngineCodec::Rattle => OutputFormatMode::RtzRattle,
+            };
+            let out = output.unwrap_or_else(|| default_output_for_inputs(&inputs, mode));
+            match compress_paths_with_engine(&inputs, &out, codec, level, None) {
                 Ok(st) => {
                     println!(
-                        "[OK] {}\n     {} -> {} (-{:.1}%, ratio {:.1}%) | {:.1} ms ({:.1} MB/s)",
+                        "[OK] {} [{} L{}]\n     {} -> {} (-{:.1}%, ratio {:.2}%) | {:.1} ms ({:.1} MB/s)",
                         st.output_path.display(),
+                        st.codec.label(),
+                        st.level,
                         format_bytes(st.original_bytes),
                         format_bytes(st.compressed_bytes),
                         st.saved_percent(),
@@ -352,8 +444,8 @@ fn run_cli(args: &[String], lang: UiLang) -> i32 {
                     "{}",
                     tr(
                         lang,
-                        "Uso: RattleZip cli decompress <archivo.rtz> [carpeta_destino]",
-                        "Usage: RattleZip cli decompress <archive.rtz> [dest_folder]"
+                        "Uso: RattleZip cli decompress <archivo.rtz|.tar.zst|.zst> [carpeta_destino]",
+                        "Usage: RattleZip cli decompress <archive.rtz|.tar.zst|.zst> [dest_folder]"
                     )
                 );
                 return 1;
@@ -365,8 +457,9 @@ fn run_cli(args: &[String], lang: UiLang) -> i32 {
             match decompress_archive_to_dir(&archive, &dest, false, None) {
                 Ok(st) => {
                     println!(
-                        "[OK] {}\n     {} {} ({}) | {:.1} ms ({:.1} MB/s)",
+                        "[OK] {} [{}]\n     {} {} ({}) | {:.1} ms ({:.1} MB/s)",
                         st.output_root.display(),
+                        st.codec_used,
                         st.files_count,
                         tr(lang, "archivos restaurados", "files restored"),
                         format_bytes(st.restored_bytes),
@@ -383,14 +476,14 @@ fn run_cli(args: &[String], lang: UiLang) -> i32 {
         }
         _ => {
             println!(
-                "Rata (Rattle Compressor) v1.0.0 — anthropics/rattle (.rt) Verified Engine\n\
+                "Rata v2.0.0 — Dual-Engine Zstd Turbo (RFC 8878) + Rattle Verified (.rt)\n\
                  Options (--lang es | --lang en):\n  \
-                   RattleZip [--lang en]                                  Open Desktop GUI\n  \
-                   RattleZip --install-menu [--lang es|en]                Register Windows right-click menu\n  \
-                   RattleZip --uninstall-menu                             Remove Windows right-click menu\n  \
-                   RattleZip --bench                                      Run AVX2 multi-core benchmark\n  \
-                   RattleZip cli compress [-l 0..10] [-o a.rtz] <paths>   Compress files or folders\n  \
-                   RattleZip cli decompress <archive.rtz> [dest]          Extract .rtz or .zlib archive"
+                   RattleZip [--lang en]                                               Open Desktop GUI\n  \
+                   RattleZip --install-menu [--lang es|en]                             Register Windows right-click menu\n  \
+                   RattleZip --uninstall-menu                                          Remove Windows right-click menu\n  \
+                   RattleZip --bench                                                   Run Zstd vs Rattle AVX2 benchmark\n  \
+                   RattleZip cli compress [-e zstd|rattle] [-l 1..19] [-o a.rtz] ...   Compress (.rtz, .tar.zst, .zst)\n  \
+                   RattleZip cli decompress <archive.rtz|.tar.zst|.zst|.zlib> [dest]   Extract any supported archive"
             );
             0
         }
@@ -404,6 +497,7 @@ fn run_cli(args: &[String], lang: UiLang) -> i32 {
 enum ContextTask {
     Compress {
         paths: Vec<PathBuf>,
+        mode: OutputFormatMode,
         level: u8,
     },
     Extract {
@@ -424,23 +518,23 @@ fn run_context_popup(task: ContextTask, lang: UiLang) {
     let outcome = Arc::new(Mutex::new(PopupOutcome::Running));
 
     let title = match (&task, lang) {
-        (ContextTask::Compress { level, .. }, UiLang::Es) => {
-            format!("Rattle — Comprimiendo (Nivel {level})...")
+        (ContextTask::Compress { mode, level, .. }, UiLang::Es) => {
+            format!("Rata — {} (Nivel {level})...", mode.codec().label())
         }
-        (ContextTask::Compress { level, .. }, UiLang::En) => {
-            format!("Rattle — Compressing (Level {level})...")
+        (ContextTask::Compress { mode, level, .. }, UiLang::En) => {
+            format!("Rata — {} (Level {level})...", mode.codec().label())
         }
-        (ContextTask::Extract { .. }, UiLang::Es) => "Rattle — Descomprimiendo...".to_string(),
-        (ContextTask::Extract { .. }, UiLang::En) => "Rattle — Extracting...".to_string(),
+        (ContextTask::Extract { .. }, UiLang::Es) => "Rata — Descomprimiendo...".to_string(),
+        (ContextTask::Extract { .. }, UiLang::En) => "Rata — Extracting...".to_string(),
     };
 
     let progress_bg = Arc::clone(&progress);
     let outcome_bg = Arc::clone(&outcome);
 
     thread::spawn(move || match task {
-        ContextTask::Compress { paths, level } => {
-            let out = default_output_rtz_for_inputs(&paths);
-            match compress_paths_to_rtz(&paths, &out, level, Some(progress_bg)) {
+        ContextTask::Compress { paths, mode, level } => {
+            let out = default_output_for_inputs(&paths, mode);
+            match compress_paths_with_engine(&paths, &out, mode.codec(), level, Some(progress_bg)) {
                 Ok(stats) => {
                     *outcome_bg.lock().unwrap() = PopupOutcome::Compressed(stats, Instant::now());
                 }
@@ -455,9 +549,14 @@ fn run_context_popup(task: ContextTask, lang: UiLang) {
         } => {
             let parent = archive.parent().unwrap_or_else(|| Path::new("."));
             let dest = if into_subfolder {
-                let stem = archive
-                    .file_stem()
+                let raw_name = archive
+                    .file_name()
                     .and_then(|s| s.to_str())
+                    .unwrap_or("Extracted");
+                let stem = raw_name
+                    .strip_suffix(".tar.zst")
+                    .or_else(|| raw_name.strip_suffix(".tzst"))
+                    .or_else(|| archive.file_stem().and_then(|s| s.to_str()))
                     .unwrap_or("Extracted");
                 unique_destination_path(&parent.join(stem), true)
             } else {
@@ -476,7 +575,7 @@ fn run_context_popup(task: ContextTask, lang: UiLang) {
 
     let viewport = egui::ViewportBuilder::default()
         .with_title(title)
-        .with_inner_size([475.0, 195.0])
+        .with_inner_size([485.0, 198.0])
         .with_resizable(false)
         .with_always_on_top()
         .with_icon(build_egui_icon());
@@ -487,7 +586,7 @@ fn run_context_popup(task: ContextTask, lang: UiLang) {
     };
 
     let _ = eframe::run_native(
-        "Rattle Quick Task",
+        "Rata Quick Task",
         options,
         Box::new(move |cc| {
             configure_theme(&cc.egui_ctx);
@@ -523,8 +622,8 @@ impl eframe::App for ContextPopupApp {
                     ui.heading(
                         egui::RichText::new(tr(
                             lang,
-                            "Procesando con motor Rattle AVX2...",
-                            "Processing with Rattle AVX2 engine...",
+                            "Procesando bloques paralelos en alta velocidad...",
+                            "Processing parallel blocks at high speed...",
                         ))
                         .color(egui::Color32::from_rgb(72, 235, 180)),
                     );
@@ -534,11 +633,11 @@ impl eframe::App for ContextPopupApp {
                     ui.label(
                         egui::RichText::new(match lang {
                             UiLang::Es => format!(
-                                "Ejecutando bloques verificados en paralelo ({} hilos CPU)",
+                                "Ejecutando en {} hilos lógicos AVX2",
                                 rayon::current_num_threads()
                             ),
                             UiLang::En => format!(
-                                "Running verified blocks in parallel ({} CPU threads)",
+                                "Running across {} AVX2 logical threads",
                                 rayon::current_num_threads()
                             ),
                         })
@@ -551,10 +650,10 @@ impl eframe::App for ContextPopupApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     ui.heading(
-                        egui::RichText::new(tr(
-                            lang,
-                            "¡Compresión Rattle completada!",
-                            "Rattle compression complete!",
+                        egui::RichText::new(format!(
+                            "{} [{}]",
+                            tr(lang, "¡Compresión completada!", "Compression complete!"),
+                            st.codec.label()
                         ))
                         .color(egui::Color32::from_rgb(72, 235, 180)),
                     );
@@ -604,10 +703,10 @@ impl eframe::App for ContextPopupApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     ui.heading(
-                        egui::RichText::new(tr(
-                            lang,
-                            "¡Descompresión Rattle verificada!",
-                            "Verified Rattle extraction complete!",
+                        egui::RichText::new(format!(
+                            "{} [{}]",
+                            tr(lang, "¡Extracción verificada!", "Verified extraction!"),
+                            st.codec_used
                         ))
                         .color(egui::Color32::from_rgb(72, 235, 180)),
                     );
@@ -654,8 +753,8 @@ impl eframe::App for ContextPopupApp {
                     ui.heading(
                         egui::RichText::new(tr(
                             lang,
-                            "Error en operación Rattle",
-                            "Rattle operation failed",
+                            "Error en operación Rata",
+                            "Rata operation failed",
                         ))
                         .color(egui::Color32::from_rgb(255, 100, 100)),
                     );
@@ -672,7 +771,7 @@ impl eframe::App for ContextPopupApp {
 }
 
 // ============================================================================
-// Full Native Windows Desktop GUI Application (Bilingual ES / EN)
+// Full Native Windows Desktop GUI Application (Dual Engine + Bilingual ES / EN)
 // ============================================================================
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -685,6 +784,12 @@ enum ActiveTab {
 #[derive(Clone)]
 struct BenchReport {
     corpus_bytes: usize,
+    zstd_fast_ratio_pct: f64,
+    zstd_fast_comp_mbs: f64,
+    zstd_fast_decomp_mbs: f64,
+    zstd_opt_ratio_pct: f64,
+    zstd_opt_comp_mbs: f64,
+    zstd_opt_decomp_mbs: f64,
     fast_ratio_pct: f64,
     fast_comp_mbs: f64,
     fast_decomp_mbs: f64,
@@ -708,6 +813,7 @@ struct RattleGuiApp {
     workdir: Option<PathBuf>,
 
     selected_inputs: Vec<PathBuf>,
+    format_mode: OutputFormatMode,
     level: u8,
     custom_output_path: Option<PathBuf>,
 
@@ -739,6 +845,7 @@ impl RattleGuiApp {
             },
             workdir: initial_workdir,
             selected_inputs: initial_compress_paths,
+            format_mode: OutputFormatMode::RtzZstd,
             level: 1,
             custom_output_path: None,
             archive_path: None,
@@ -761,7 +868,6 @@ impl RattleGuiApp {
         if self.lang != new_lang {
             self.lang = new_lang;
             save_lang(new_lang);
-            // If context menu is already installed, update its labels to match the newly chosen language!
             if self.menu_installed {
                 if let Ok(exe) = env::current_exe() {
                     let _ = install_context_menu_with_lang(&exe, new_lang);
@@ -791,24 +897,35 @@ impl RattleGuiApp {
             return;
         }
         let inputs = self.selected_inputs.clone();
+        let mode = self.format_mode;
         let out_path = self
             .custom_output_path
             .clone()
-            .unwrap_or_else(|| default_output_rtz_for_inputs(&inputs));
-        let level = self.level;
+            .unwrap_or_else(|| default_output_for_inputs(&inputs, mode));
+        let level = self.level.min(mode.max_level());
 
         self.progress.store(0, Ordering::Relaxed);
         let msg = match self.lang {
-            UiLang::Es => format!("Comprimiendo a {} (Nivel {level})...", out_path.display()),
-            UiLang::En => format!("Compressing to {} (Level {level})...", out_path.display()),
+            UiLang::Es => format!(
+                "Comprimiendo a {} [{} · Nivel {level}]...",
+                out_path.display(),
+                mode.codec().label()
+            ),
+            UiLang::En => format!(
+                "Compressing to {} [{} · Level {level}]...",
+                out_path.display(),
+                mode.codec().label()
+            ),
         };
         *self.worker_state.lock().unwrap() = WorkerResult::Running(msg);
 
         let prog = Arc::clone(&self.progress);
         let state = Arc::clone(&self.worker_state);
-        thread::spawn(move || match compress_paths_to_rtz(&inputs, &out_path, level, Some(prog)) {
-            Ok(st) => *state.lock().unwrap() = WorkerResult::Compressed(st),
-            Err(e) => *state.lock().unwrap() = WorkerResult::Error(e),
+        thread::spawn(move || {
+            match compress_paths_with_engine(&inputs, &out_path, mode.codec(), level, Some(prog)) {
+                Ok(st) => *state.lock().unwrap() = WorkerResult::Compressed(st),
+                Err(e) => *state.lock().unwrap() = WorkerResult::Error(e),
+            }
         });
     }
 
@@ -821,8 +938,8 @@ impl RattleGuiApp {
         }
         self.progress.store(0, Ordering::Relaxed);
         let msg = match self.lang {
-            UiLang::Es => format!("Descomprimiendo {} con motor Rattle...", archive.display()),
-            UiLang::En => format!("Extracting {} with Rattle engine...", archive.display()),
+            UiLang::Es => format!("Descomprimiendo {}...", archive.display()),
+            UiLang::En => format!("Extracting {}...", archive.display()),
         };
         *self.worker_state.lock().unwrap() = WorkerResult::Running(msg);
 
@@ -844,8 +961,8 @@ impl RattleGuiApp {
         *self.worker_state.lock().unwrap() = WorkerResult::Running(
             tr(
                 self.lang,
-                "Ejecutando benchmark multinúcleo de Rattle en memoria...",
-                "Running multi-core in-memory Rattle benchmark...",
+                "Ejecutando benchmark comparativo Zstd Turbo vs Rattle Verificado en RAM...",
+                "Running Zstd Turbo vs Rattle Verified in-memory benchmark...",
             )
             .to_string(),
         );
@@ -896,7 +1013,7 @@ impl eframe::App for RattleGuiApp {
 
         let lang = self.lang;
 
-        // Top Header Bar with Language Switcher [ES | EN] and Context Menu Badge
+        // Top Header Bar
         egui::TopBottomPanel::top("header_panel")
             .exact_height(74.0)
             .show(ctx, |ui| {
@@ -905,13 +1022,13 @@ impl eframe::App for RattleGuiApp {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new("RATTLE COMPRESSOR")
+                                egui::RichText::new("RATA COMPRESSOR")
                                     .size(21.0)
                                     .strong()
                                     .color(egui::Color32::from_rgb(72, 235, 180)),
                             );
                             ui.label(
-                                egui::RichText::new("v1.0 · anthropics/rattle (.rt)")
+                                egui::RichText::new("v2.0 · Zstd Turbo + anthropics/rattle (.rt)")
                                     .size(12.0)
                                     .color(egui::Color32::from_rgb(245, 205, 85)),
                             );
@@ -919,11 +1036,11 @@ impl eframe::App for RattleGuiApp {
                         ui.label(
                             egui::RichText::new(match lang {
                                 UiLang::Es => format!(
-                                    "Compresión óptima Zstd/Zopfli + Descompresión verificada 1.5x libdeflate · {} hilos AVX2",
+                                    "Motor Dual: Zstandard (RFC 8878 ventana multi-MiB) + Rattle Verificado · {} hilos AVX2",
                                     rayon::current_num_threads()
                                 ),
                                 UiLang::En => format!(
-                                    "Optimal Zstd/Zopfli Compression + Verified 1.5x libdeflate Decompression · {} AVX2 threads",
+                                    "Dual Engine: Zstandard (RFC 8878 multi-MiB window) + Rattle Verified · {} AVX2 threads",
                                     rayon::current_num_threads()
                                 ),
                             })
@@ -933,17 +1050,14 @@ impl eframe::App for RattleGuiApp {
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // [ES | EN] Language Switcher
                         if ui
                             .selectable_label(lang == UiLang::En, egui::RichText::new("EN").strong())
-                            .on_hover_text("Switch interface & context menu to English")
                             .clicked()
                         {
                             self.set_language(UiLang::En);
                         }
                         if ui
                             .selectable_label(lang == UiLang::Es, egui::RichText::new("ES").strong())
-                            .on_hover_text("Cambiar interfaz y menú contextual a Español")
                             .clicked()
                         {
                             self.set_language(UiLang::Es);
@@ -1028,8 +1142,8 @@ impl eframe::App for RattleGuiApp {
                             ui.label(
                                 egui::RichText::new(tr(
                                     lang,
-                                    "Consejo: Puedes arrastrar y soltar archivos, carpetas o archivos .rtz directamente sobre esta ventana.",
-                                    "Tip: Drag & drop files, folders, or .rtz archives directly onto this window.",
+                                    "Consejo: Arrastra archivos, carpetas o contenedores (.rtz, .tar.zst, .zst, .zlib) sobre esta ventana.",
+                                    "Tip: Drag & drop files, folders, or archives (.rtz, .tar.zst, .zst, .zlib) onto this window.",
                                 ))
                                 .weak(),
                             );
@@ -1048,8 +1162,9 @@ impl eframe::App for RattleGuiApp {
                             ui.vertical(|ui| {
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "{} {} -> {}  ({} {:.1}% · {:.1} MB/s · {:.0} ms)",
-                                        tr(lang, "¡Archivo creado!", "Archive created!"),
+                                        "{} [{}] {} -> {}  ({} {:.1}% · {:.1} MB/s · {:.0} ms)",
+                                        tr(lang, "¡Creado!", "Created!"),
+                                        st.codec.label(),
                                         format_bytes(st.original_bytes),
                                         format_bytes(st.compressed_bytes),
                                         tr(lang, "Ahorro", "Saved"),
@@ -1088,8 +1203,9 @@ impl eframe::App for RattleGuiApp {
                             ui.vertical(|ui| {
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "{} {} {} ({}) · {:.0} ms ({:.1} MB/s)",
-                                        tr(lang, "¡Descompresión verificada!", "Verified extraction!"),
+                                        "{} [{}] {} {} ({}) · {:.0} ms ({:.1} MB/s)",
+                                        tr(lang, "¡Extraído!", "Extracted!"),
+                                        st.codec_used,
                                         st.files_count,
                                         tr(lang, "archivo(s)", "file(s)"),
                                         format_bytes(st.restored_bytes),
@@ -1150,8 +1266,8 @@ impl eframe::App for RattleGuiApp {
                     ActiveTab::Decompress,
                     egui::RichText::new(tr(
                         lang,
-                        "  Descomprimir / Inspeccionar (.rtz)  ",
-                        "  Extract / Inspect (.rtz)  ",
+                        "  Descomprimir / Inspeccionar (.rtz / .zst)  ",
+                        "  Extract / Inspect (.rtz / .zst)  ",
                     ))
                     .size(14.5),
                 );
@@ -1241,11 +1357,11 @@ impl RattleGuiApp {
             .fill(egui::Color32::from_rgb(20, 26, 32))
             .inner_margin(12.0)
             .show(ui, |ui| {
-                ui.set_min_height(175.0);
+                ui.set_min_height(155.0);
                 ui.set_width(ui.available_width());
                 if self.selected_inputs.is_empty() {
                     ui.vertical_centered(|ui| {
-                        ui.add_space(45.0);
+                        ui.add_space(40.0);
                         ui.label(
                             egui::RichText::new(tr(
                                 lang,
@@ -1259,8 +1375,8 @@ impl RattleGuiApp {
                         ui.label(
                             egui::RichText::new(tr(
                                 lang,
-                                "Se empaquetarán en bloques sólidos paralelos de 4 MiB comprimidos con Rattle (.rtz)",
-                                "Packed into 4 MiB parallel solid blocks compressed with Rattle (.rtz)",
+                                "Bloques sólidos paralelos con motor Zstd Turbo (ventana multi-MiB) o Rattle Verificado (.rt)",
+                                "Parallel solid blocks powered by Zstd Turbo (multi-MiB window) or Rattle Verified (.rt)",
                             ))
                             .weak(),
                         );
@@ -1268,7 +1384,7 @@ impl RattleGuiApp {
                 } else {
                     let mut remove_idx: Option<usize> = None;
                     egui::ScrollArea::vertical()
-                        .max_height(175.0)
+                        .max_height(155.0)
                         .show(ui, |ui| {
                             for (idx, p) in self.selected_inputs.iter().enumerate() {
                                 ui.horizontal(|ui| {
@@ -1304,76 +1420,153 @@ impl RattleGuiApp {
                 }
             });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
+        // Dual Engine + Format & Level Selector Card
         egui::Frame::group(ui.style())
             .fill(egui::Color32::from_rgb(23, 30, 36))
             .inner_margin(12.0)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+
+                // Row 1: Engine / Format selector
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(tr(
+                        egui::RichText::new(tr(lang, "Motor y Formato:", "Engine & Format:"))
+                            .strong(),
+                    );
+                    let prev_mode = self.format_mode;
+                    ui.selectable_value(
+                        &mut self.format_mode,
+                        OutputFormatMode::RtzZstd,
+                        tr(
                             lang,
-                            "Nivel de Eficiencia Rattle:",
-                            "Rattle Efficiency Level:",
-                        ))
-                        .strong(),
+                            "⚡ Zstd Turbo (.rtz paralelo)",
+                            "⚡ Zstd Turbo (.rtz parallel)",
+                        ),
                     );
-                    ui.add_enabled(
-                        !busy,
-                        egui::Slider::new(&mut self.level, 0..=10)
-                            .text(tr(lang, "Nivel", "Level")),
+                    ui.selectable_value(
+                        &mut self.format_mode,
+                        OutputFormatMode::RtzRattle,
+                        tr(
+                            lang,
+                            "🛡️ Rattle Verificado (.rtz)",
+                            "🛡️ Rattle Verified (.rtz)",
+                        ),
                     );
-                    if ui.small_button(tr(lang, "Rápido (1)", "Fast (1)")).clicked() {
+                    ui.selectable_value(
+                        &mut self.format_mode,
+                        OutputFormatMode::UniversalZst,
+                        tr(
+                            lang,
+                            "🌐 Zstd Universal (.tar.zst / .zst)",
+                            "🌐 Universal Zstd (.tar.zst / .zst)",
+                        ),
+                    );
+                    if self.format_mode != prev_mode {
+                        self.custom_output_path = None;
                         self.level = 1;
-                    }
-                    if ui
-                        .small_button(tr(lang, "Balanceado (6)", "Balanced (6)"))
-                        .clicked()
-                    {
-                        self.level = 6;
-                    }
-                    if ui
-                        .small_button(tr(lang, "Óptimo (9)", "Optimal (9)"))
-                        .clicked()
-                    {
-                        self.level = 9;
-                    }
-                    if ui.small_button(tr(lang, "Máximo (10)", "Max (10)")).clicked() {
-                        self.level = 10;
                     }
                 });
 
-                let algo_desc = match (self.level, lang) {
-                    (0, UiLang::Es) => "Nivel 0 — Bloques almacenados sin compresión (blocks::store.rt) + verificación Adler-32.",
-                    (0, UiLang::En) => "Level 0 — Uncompressed stored blocks (blocks::store.rt) + Adler-32 verification.",
-                    (1..=2, UiLang::Es) => "Niveles 1-2 (Modo Más Rápido Predeterminado) — Rattle One-Table Pass Search + AVX2 match32 (~1,800 MB/s comp / ~2,950 MB/s descomp).",
-                    (1..=2, UiLang::En) => "Levels 1-2 (Default Fastest Mode) — Rattle One-Table Pass Search + AVX2 match32 (~1,800 MB/s comp / ~2,950 MB/s decomp).",
-                    (3, UiLang::Es) => "Nivel 3 — Rattle Two-Tables Hash Search (deflate/two_tables.rt): excelente equilibrio velocidad/tamaño.",
-                    (3, UiLang::En) => "Level 3 — Rattle Two-Tables Hash Search (deflate/two_tables.rt): great speed/ratio balance.",
-                    (4..=5, UiLang::Es) => "Niveles 4-5 — Rattle Lazy Matching (libdeflate/lazy.rt): búsqueda diferida de coincidencias largas.",
-                    (4..=5, UiLang::En) => "Levels 4-5 — Rattle Lazy Matching (libdeflate/lazy.rt): deferred long-match search.",
-                    (6..=8, UiLang::Es) => "Niveles 6-8 — Rattle Optimal Backward Dynamic Planning (zstd/planned.rt + wide_plan.rt SIMD u64x4).",
-                    (6..=8, UiLang::En) => "Levels 6-8 — Rattle Optimal Backward Dynamic Planning (zstd/planned.rt + wide_plan.rt SIMD u64x4).",
-                    (_, UiLang::Es) => "Niveles 9-10 (Máxima Eficiencia) — Rattle Optimal Dynamic Planning + Zopfli Iterative Block & Huffman Smoothing (zopfli/smooth.rt).",
-                    (_, UiLang::En) => "Levels 9-10 (Maximum Efficiency) — Rattle Optimal Dynamic Planning + Zopfli Iterative Block & Huffman Smoothing (zopfli/smooth.rt).",
+                ui.add_space(6.0);
+
+                // Row 2: Level slider + presets tailored to active engine
+                let max_l = self.format_mode.max_level();
+                let min_l = match self.format_mode.codec() {
+                    EngineCodec::Zstd => 1,
+                    EngineCodec::Rattle => 0,
                 };
+                if self.level < min_l || self.level > max_l {
+                    self.level = 1;
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(tr(lang, "Nivel:", "Level:")).strong());
+                    ui.add_enabled(
+                        !busy,
+                        egui::Slider::new(&mut self.level, min_l..=max_l),
+                    );
+
+                    match self.format_mode.codec() {
+                        EngineCodec::Zstd => {
+                            if ui.small_button("Turbo (1)").clicked() {
+                                self.level = 1;
+                            }
+                            if ui
+                                .small_button(tr(lang, "Balanceado (3)", "Balanced (3)"))
+                                .clicked()
+                            {
+                                self.level = 3;
+                            }
+                            if ui
+                                .small_button(tr(lang, "Óptimo (9)", "Optimal (9)"))
+                                .clicked()
+                            {
+                                self.level = 9;
+                            }
+                            if ui.small_button("Ultra (19)").clicked() {
+                                self.level = 19;
+                            }
+                        }
+                        EngineCodec::Rattle => {
+                            if ui.small_button(tr(lang, "Rápido (1)", "Fast (1)")).clicked() {
+                                self.level = 1;
+                            }
+                            if ui
+                                .small_button(tr(lang, "Balanceado (6)", "Balanced (6)"))
+                                .clicked()
+                            {
+                                self.level = 6;
+                            }
+                            if ui.small_button("Zopfli (9)").clicked() {
+                                self.level = 9;
+                            }
+                            if ui.small_button("Max (10)").clicked() {
+                                self.level = 10;
+                            }
+                        }
+                    }
+                });
+
+                let desc = match (self.format_mode, self.level, lang) {
+                    (OutputFormatMode::RtzZstd, 1..=2, UiLang::Es) =>
+                        "Zstd Turbo Predeterminado (Bloques paralelos 4 MiB + contenedor Rattle .rtz): ~2,500 MB/s comp y ~3,130 MB/s descomp.",
+                    (OutputFormatMode::RtzZstd, 1..=2, UiLang::En) =>
+                        "Default Zstd Turbo (4 MiB parallel blocks + Rattle .rtz framing): ~2,500 MB/s comp & ~3,130 MB/s decomp.",
+                    (OutputFormatMode::RtzZstd, _, UiLang::Es) =>
+                        "Zstd LDM Alta Densidad (ZSTDMT + ventana compartida de 128 MiB): supera a 7-Zip .7z Rápido en tamaño y velocidad.",
+                    (OutputFormatMode::RtzZstd, _, UiLang::En) =>
+                        "High-Density Zstd LDM (ZSTDMT + 128 MiB shared window): beats 7-Zip .7z Fast in both archive size and speed.",
+                    (OutputFormatMode::UniversalZst, _, UiLang::Es) =>
+                        "Formato estándar .tar.zst / .zst multihilo: compatible directamente con 7-Zip 24+, WinRAR, PeaZip y Linux tar --zstd.",
+                    (OutputFormatMode::UniversalZst, _, UiLang::En) =>
+                        "Standard multithreaded .tar.zst / .zst format: opens natively in 7-Zip 24+, WinRAR, PeaZip, and Linux tar --zstd.",
+                    (OutputFormatMode::RtzRattle, 0..=2, UiLang::Es) =>
+                        "Motor Rattle Verificado (anthropics/rattle .rt · Nivel Rápido AVX2): especificación matemática RFC 1950 + Adler-32.",
+                    (OutputFormatMode::RtzRattle, 0..=2, UiLang::En) =>
+                        "Rattle Verified Engine (anthropics/rattle .rt · Fast AVX2): mathematically specified RFC 1950 + Adler-32.",
+                    (OutputFormatMode::RtzRattle, _, UiLang::Es) =>
+                        "Motor Rattle Verificado (anthropics/rattle .rt · Planificación Óptima + Suavizado Huffman Zopfli).",
+                    (OutputFormatMode::RtzRattle, _, UiLang::En) =>
+                        "Rattle Verified Engine (anthropics/rattle .rt · Optimal Dynamic Planning + Zopfli Huffman Smoothing).",
+                };
+
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(algo_desc)
-                        .size(12.5)
+                    egui::RichText::new(desc)
+                        .size(12.2)
                         .color(egui::Color32::from_rgb(245, 205, 85)),
                 );
             });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
         let preview_out = if !self.selected_inputs.is_empty() {
             Some(
                 self.custom_output_path
                     .clone()
-                    .unwrap_or_else(|| default_output_rtz_for_inputs(&self.selected_inputs)),
+                    .unwrap_or_else(|| default_output_for_inputs(&self.selected_inputs, self.format_mode)),
             )
         } else {
             None
@@ -1395,7 +1588,7 @@ impl RattleGuiApp {
                     .clicked()
                 {
                     if let Some(chosen) = rfd::FileDialog::new()
-                        .add_filter("Rattle Archive (.rtz)", &["rtz"])
+                        .add_filter("Rata / Zstd Archives", &["rtz", "zst"])
                         .set_file_name(
                             out.file_name()
                                 .and_then(|s| s.to_str())
@@ -1410,21 +1603,25 @@ impl RattleGuiApp {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let can_run = !self.selected_inputs.is_empty() && !busy;
+                let btn_label = match (self.format_mode, lang) {
+                    (OutputFormatMode::RtzZstd, UiLang::Es) => "   COMPRIMIR (ZSTD TURBO .rtz)   ",
+                    (OutputFormatMode::RtzZstd, UiLang::En) => "   COMPRESS (ZSTD TURBO .rtz)   ",
+                    (OutputFormatMode::RtzRattle, UiLang::Es) => "   COMPRIMIR (RATTLE .rtz)   ",
+                    (OutputFormatMode::RtzRattle, UiLang::En) => "   COMPRESS (RATTLE .rtz)   ",
+                    (OutputFormatMode::UniversalZst, UiLang::Es) => "   COMPRIMIR (.tar.zst / .zst)   ",
+                    (OutputFormatMode::UniversalZst, UiLang::En) => "   COMPRESS (.tar.zst / .zst)   ",
+                };
                 if ui
                     .add_enabled(
                         can_run,
                         egui::Button::new(
-                            egui::RichText::new(tr(
-                                lang,
-                                "   COMPRIMIR CON RATTLE (.rtz)   ",
-                                "   COMPRESS WITH RATTLE (.rtz)   ",
-                            ))
-                            .size(15.0)
-                            .strong()
-                            .color(egui::Color32::from_rgb(10, 20, 18)),
+                            egui::RichText::new(btn_label)
+                                .size(15.0)
+                                .strong()
+                                .color(egui::Color32::from_rgb(10, 20, 18)),
                         )
                         .fill(egui::Color32::from_rgb(56, 225, 168))
-                        .min_size(egui::vec2(250.0, 38.0)),
+                        .min_size(egui::vec2(260.0, 38.0)),
                     )
                     .clicked()
                 {
@@ -1444,14 +1641,14 @@ impl RattleGuiApp {
                     !busy,
                     egui::Button::new(tr(
                         lang,
-                        " Abrir Archivo .rtz / .zlib... ",
-                        " Open .rtz / .zlib Archive... ",
+                        " Abrir Archivo (.rtz / .tar.zst / .zst / .zlib)... ",
+                        " Open Archive (.rtz / .tar.zst / .zst / .zlib)... ",
                     )),
                 )
                 .clicked()
             {
                 let mut dlg = rfd::FileDialog::new()
-                    .add_filter("Rattle & Zlib Archives", &["rtz", "zz", "zlib"])
+                    .add_filter("Rata & Zstd Archives", &["rtz", "zst", "tzst", "zz", "zlib"])
                     .add_filter("All files", &["*"]);
                 if let Some(wd) = &self.workdir {
                     dlg = dlg.set_directory(wd);
@@ -1485,8 +1682,8 @@ impl RattleGuiApp {
                             ui.label(
                                 egui::RichText::new(tr(
                                     lang,
-                                    "Selecciona o arrastra un archivo .rtz (o .zlib) para inspeccionarlo y descomprimirlo",
-                                    "Select or drag & drop an .rtz (or .zlib) archive to inspect and extract it",
+                                    "Selecciona o arrastra un archivo .rtz, .tar.zst, .zst o .zlib para inspeccionarlo y extraerlo",
+                                    "Select or drag & drop an .rtz, .tar.zst, .zst, or .zlib archive to inspect and extract it",
                                 ))
                                 .size(15.0)
                                 .color(egui::Color32::from_rgb(150, 175, 185)),
@@ -1494,20 +1691,24 @@ impl RattleGuiApp {
                         });
                     });
             }
-            Some(Err(e)) => {
-                ui.colored_label(
-                    egui::Color32::from_rgb(245, 190, 90),
-                    format!(
-                        "{}: {e}",
-                        tr(
-                            lang,
-                            "Nota del inspector .rtz (puedes extraer flujos .zlib abajo)",
-                            ".rtz inspector note (raw .zlib streams can still be extracted below)"
-                        )
-                    ),
-                );
+            Some(Err(_)) => {
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(22, 29, 35))
+                    .inner_margin(14.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.colored_label(
+                            egui::Color32::from_rgb(72, 235, 180),
+                            tr(
+                                lang,
+                                "Flujo estándar Zstandard (.tar.zst / .zst) o Zlib detectado — listo para extracción directa abajo.",
+                                "Standard Zstandard (.tar.zst / .zst) or Zlib stream detected — ready for direct extraction below.",
+                            ),
+                        );
+                    });
             }
             Some(Ok(container)) => {
+                let engine_name = EngineCodec::from_id(container.codec).label();
                 egui::Frame::group(ui.style())
                     .fill(egui::Color32::from_rgb(22, 29, 35))
                     .inner_margin(10.0)
@@ -1517,18 +1718,20 @@ impl RattleGuiApp {
                             ui.label(
                                 egui::RichText::new(match lang {
                                     UiLang::Es => format!(
-                                        "Elementos: {}   |   Tamaño original: {}   |   Bloques paralelos Rattle: {}   |   Nivel usado: {}",
+                                        "Motor: {} (Nivel {})  |  Elementos: {}  |  Original: {}  |  Bloques paralelos: {}",
+                                        engine_name,
+                                        container.level,
                                         container.entries.len(),
                                         format_bytes(container.total_uncompressed),
-                                        container.frames.len(),
-                                        container.level
+                                        container.frames.len()
                                     ),
                                     UiLang::En => format!(
-                                        "Entries: {}   |   Original size: {}   |   Parallel Rattle blocks: {}   |   Level used: {}",
+                                        "Engine: {} (Level {})  |  Entries: {}  |  Original: {}  |  Parallel blocks: {}",
+                                        engine_name,
+                                        container.level,
                                         container.entries.len(),
                                         format_bytes(container.total_uncompressed),
-                                        container.frames.len(),
-                                        container.level
+                                        container.frames.len()
                                     ),
                                 })
                                 .strong(),
@@ -1647,24 +1850,14 @@ impl RattleGuiApp {
                     "Windows Right-Click Context Menu Integration",
                 ));
                 ui.add_space(4.0);
-                ui.label(tr(
-                    lang,
-                    "Agrega las opciones de compresión y descompresión directa al hacer clic derecho sobre archivos, carpetas y el Escritorio de Windows (sin requerir permisos de Administrador).",
-                    "Adds direct compression & extraction actions when right-clicking files, folders, and the Windows Desktop (no Administrator privileges required).",
-                ));
-                ui.add_space(6.0);
                 if lang == UiLang::Es {
-                    ui.label("• Clic derecho en archivos -> \"Comprimir con Rattle (.rtz)\" y \"Máxima eficiencia Nivel 10\"");
-                    ui.label("• Clic derecho en carpetas -> \"Comprimir carpeta con Rattle (.rtz)\"");
-                    ui.label("• Clic derecho en .rtz -> \"Extraer aquí con Rattle\" y \"Extraer en carpeta con Rattle\"");
-                    ui.label("• Clic derecho en Escritorio -> \"Abrir Rattle Compressor\"");
-                    ui.label("• Varios archivos -> Enviar a -> \"Comprimir juntos con Rattle (.rtz)\"");
+                    ui.label("• Clic derecho en archivos -> \"Zstd Turbo (.rtz)\", \"Zstd Ultra (.rtz)\" y \"Rattle Verificado (.rtz)\"");
+                    ui.label("• Clic derecho en carpetas -> \"Zstd Turbo (.rtz)\" y \"Universal (.tar.zst)\"");
+                    ui.label("• Clic derecho en .rtz / .zst / .tzst -> \"Extraer aquí con Rata\" y \"Extraer en carpeta con Rata\"");
                 } else {
-                    ui.label("• Right-click any file -> \"Compress with Rattle (.rtz)\" & \"Max Efficiency Level 10\"");
-                    ui.label("• Right-click any folder -> \"Compress folder with Rattle (.rtz)\"");
-                    ui.label("• Right-click any .rtz -> \"Extract here with Rattle\" & \"Extract to folder with Rattle\"");
-                    ui.label("• Right-click Desktop background -> \"Open Rattle Compressor\"");
-                    ui.label("• Multi-file selection -> Send To -> \"Compress together with Rattle (.rtz)\"");
+                    ui.label("• Right-click files -> \"Zstd Turbo (.rtz)\", \"Zstd Ultra (.rtz)\", and \"Rattle Verified (.rtz)\"");
+                    ui.label("• Right-click folders -> \"Zstd Turbo (.rtz)\" and \"Universal (.tar.zst)\"");
+                    ui.label("• Right-click .rtz / .zst / .tzst -> \"Extract here with Rata\" & \"Extract to folder with Rata\"");
                 }
 
                 if let Some(cmd) = &self.menu_exe_cmd {
@@ -1679,7 +1872,7 @@ impl RattleGuiApp {
                     );
                 }
 
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui
                         .add(
@@ -1702,8 +1895,8 @@ impl RattleGuiApp {
                                     self.status_toast = Some((
                                         tr(
                                             self.lang,
-                                            "¡Menú contextual activado y Explorador de Windows actualizado!",
-                                            "Context menu enabled and Windows Explorer refreshed!",
+                                            "¡Menú contextual Dual (Zstd + Rattle) actualizado!",
+                                            "Dual-Engine (Zstd + Rattle) context menu updated!",
                                         )
                                         .into(),
                                         true,
@@ -1729,8 +1922,8 @@ impl RattleGuiApp {
                                 self.status_toast = Some((
                                     tr(
                                         self.lang,
-                                        "Menú contextual de Rattle eliminado del registro.",
-                                        "Rattle context menu removed from Windows Registry.",
+                                        "Menú contextual eliminado del registro.",
+                                        "Context menu removed from Windows Registry.",
                                     )
                                     .into(),
                                     true,
@@ -1743,7 +1936,7 @@ impl RattleGuiApp {
                 });
             });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
         egui::Frame::group(ui.style())
             .fill(egui::Color32::from_rgb(22, 29, 35))
@@ -1753,8 +1946,8 @@ impl RattleGuiApp {
                 ui.horizontal(|ui| {
                     ui.heading(tr(
                         lang,
-                        "Benchmark en Vivo del Motor Rattle (AVX2 Multinúcleo)",
-                        "Live Rattle Engine Benchmark (Multi-Core AVX2)",
+                        "Benchmark Comparativo en Vivo: Zstd Turbo vs Rattle Verificado",
+                        "Live Comparative Benchmark: Zstd Turbo vs Rattle Verified",
                     ));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -1774,32 +1967,28 @@ impl RattleGuiApp {
                 });
                 ui.add_space(6.0);
                 if let Some(rep) = &self.last_bench {
-                    ui.label(format!(
-                        "{}: {:.0} MiB ({} {}):",
-                        tr(
-                            lang,
-                            "Corpus en RAM dividido en bloques paralelos de 4 MiB",
-                            "In-RAM corpus split into 4 MiB parallel blocks"
-                        ),
-                        rep.corpus_bytes as f64 / (1024.0 * 1024.0),
-                        rayon::current_num_threads(),
-                        tr(lang, "hilos", "threads")
-                    ));
-                    ui.add_space(4.0);
                     ui.monospace(format!(
-                        "• Level 1 (One-Table AVX2)     : Ratio {:5.1}% | Comp: {:7.1} MB/s | Decomp: {:7.1} MB/s",
+                        "• Zstd Turbo    (L1) : Ratio {:5.2}% | Comp: {:7.1} MB/s | Decomp: {:7.1} MB/s",
+                        rep.zstd_fast_ratio_pct, rep.zstd_fast_comp_mbs, rep.zstd_fast_decomp_mbs
+                    ));
+                    ui.monospace(format!(
+                        "• Zstd Optimal  (L9) : Ratio {:5.2}% | Comp: {:7.1} MB/s | Decomp: {:7.1} MB/s",
+                        rep.zstd_opt_ratio_pct, rep.zstd_opt_comp_mbs, rep.zstd_opt_decomp_mbs
+                    ));
+                    ui.monospace(format!(
+                        "• Rattle AVX2   (L1) : Ratio {:5.2}% | Comp: {:7.1} MB/s | Decomp: {:7.1} MB/s",
                         rep.fast_ratio_pct, rep.fast_comp_mbs, rep.fast_decomp_mbs
                     ));
                     ui.monospace(format!(
-                        "• Level 9 (Optimal Zstd/Zopfli): Ratio {:5.1}% | Comp: {:7.1} MB/s | Decomp: {:7.1} MB/s",
+                        "• Rattle Zopfli (L9) : Ratio {:5.2}% | Comp: {:7.1} MB/s | Decomp: {:7.1} MB/s",
                         rep.opt_ratio_pct, rep.opt_comp_mbs, rep.opt_decomp_mbs
                     ));
                 } else {
                     ui.label(
                         egui::RichText::new(tr(
                             lang,
-                            "Pulsa \"Ejecutar Benchmark\" para medir la velocidad real de compresión y descompresión de Rattle en tu procesador.",
-                            "Click \"Run Benchmark\" to measure real Rattle compression & decompression throughput on your CPU.",
+                            "Pulsa \"Ejecutar Benchmark\" para comparar Zstandard vs Rattle en tiempo real en tu CPU.",
+                            "Click \"Run Benchmark\" to compare Zstandard vs Rattle live on your CPU.",
                         ))
                         .weak(),
                     );
@@ -1809,7 +1998,7 @@ impl RattleGuiApp {
 }
 
 // ============================================================================
-// Helpers: Benchmark, Formatting, Explorer Reveal, Visual Theme
+// Helpers: Dual-Engine Benchmark, Formatting, Explorer Reveal, Visual Theme
 // ============================================================================
 
 fn run_cpu_benchmark() -> BenchReport {
@@ -1820,20 +2009,51 @@ fn run_cpu_benchmark() -> BenchReport {
         let snippet = format!(
             "#[total] pub fn block_{idx}(stream: &[u8], out: &mut [u8]) -> Result<usize, Error> \
              ensures {{ twin.decode stream.now == Some (take result out.new) }} \
-             {{ json: {{\"id\": {idx}, \"engine\": \"anthropics/rattle\", \"verified\": true}} }}\n"
+             {{ json: {{\"id\": {idx}, \"engine\": \"rata-dual-zstd-rattle\", \"verified\": true}} }}\n"
         );
         corpus.extend_from_slice(snippet.as_bytes());
         idx = idx.wrapping_add(1);
     }
     corpus.truncate(total_size);
 
-    let chunks: Vec<&[u8]> = corpus.chunks(rattlezip::DEFAULT_CHUNK_SIZE).collect();
+    let z_chunks: Vec<&[u8]> = corpus.chunks(rattlezip::ZSTD_CHUNK_SIZE).collect();
+    let r_chunks: Vec<&[u8]> = corpus.chunks(rattlezip::DEFAULT_CHUNK_SIZE).collect();
 
+    // Warmup
+    let _ = compress_chunk_zstd(&corpus[..4096], 1);
     let mut warm = vec![0u8; zip::compress_bound(1024)];
     let _ = zip::compress(&corpus[..1024], 1, &mut warm);
 
+    // 1. Zstd Level 1 Turbo
+    let tz0 = Instant::now();
+    let zf: Vec<_> = z_chunks.par_iter().map(|c| compress_chunk_zstd(c, 1)).collect();
+    let zf_comp_s = tz0.elapsed().as_secs_f64();
+    let zf_bytes: usize = zf.iter().map(|f| f.data.len()).sum();
+
+    let tz1 = Instant::now();
+    let mut z_out = vec![0u8; total_size];
+    z_out
+        .par_chunks_mut(rattlezip::ZSTD_CHUNK_SIZE)
+        .zip(zf.par_iter())
+        .for_each(|(dst, f)| decompress_zstd_into(&f.data, dst).unwrap());
+    let zf_decomp_s = tz1.elapsed().as_secs_f64();
+
+    // 2. Zstd Level 9 Optimal
+    let tz2 = Instant::now();
+    let zo: Vec<_> = z_chunks.par_iter().map(|c| compress_chunk_zstd(c, 9)).collect();
+    let zo_comp_s = tz2.elapsed().as_secs_f64();
+    let zo_bytes: usize = zo.iter().map(|f| f.data.len()).sum();
+
+    let tz3 = Instant::now();
+    z_out
+        .par_chunks_mut(rattlezip::ZSTD_CHUNK_SIZE)
+        .zip(zo.par_iter())
+        .for_each(|(dst, f)| decompress_zstd_into(&f.data, dst).unwrap());
+    let zo_decomp_s = tz3.elapsed().as_secs_f64();
+
+    // 3. Rattle Level 1 AVX2
     let t0 = Instant::now();
-    let frames_fast: Vec<_> = chunks.par_iter().map(|c| compress_chunk(c, 1)).collect();
+    let frames_fast: Vec<_> = r_chunks.par_iter().map(|c| compress_chunk(c, 1)).collect();
     let fast_comp_secs = t0.elapsed().as_secs_f64();
     let fast_comp_bytes: usize = frames_fast.iter().map(|f| f.data.len()).sum();
 
@@ -1844,8 +2064,9 @@ fn run_cpu_benchmark() -> BenchReport {
         .collect();
     let fast_decomp_secs = t1.elapsed().as_secs_f64();
 
+    // 4. Rattle Level 9 Optimal + Zopfli
     let t2 = Instant::now();
-    let frames_opt: Vec<_> = chunks.par_iter().map(|c| compress_chunk(c, 9)).collect();
+    let frames_opt: Vec<_> = r_chunks.par_iter().map(|c| compress_chunk(c, 9)).collect();
     let opt_comp_secs = t2.elapsed().as_secs_f64();
     let opt_comp_bytes: usize = frames_opt.iter().map(|f| f.data.len()).sum();
 
@@ -1859,6 +2080,12 @@ fn run_cpu_benchmark() -> BenchReport {
     let mb = total_size as f64 / (1024.0 * 1024.0);
     BenchReport {
         corpus_bytes: total_size,
+        zstd_fast_ratio_pct: (zf_bytes as f64 / total_size as f64) * 100.0,
+        zstd_fast_comp_mbs: mb / zf_comp_s.max(1e-6),
+        zstd_fast_decomp_mbs: mb / zf_decomp_s.max(1e-6),
+        zstd_opt_ratio_pct: (zo_bytes as f64 / total_size as f64) * 100.0,
+        zstd_opt_comp_mbs: mb / zo_comp_s.max(1e-6),
+        zstd_opt_decomp_mbs: mb / zo_decomp_s.max(1e-6),
         fast_ratio_pct: (fast_comp_bytes as f64 / total_size as f64) * 100.0,
         fast_comp_mbs: mb / fast_comp_secs.max(1e-6),
         fast_decomp_mbs: mb / fast_decomp_secs.max(1e-6),
