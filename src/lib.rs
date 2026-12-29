@@ -979,6 +979,19 @@ mod tests {
             assert_eq!(d_len, payload.len());
             assert_eq!(fast_out, payload, "Fast inflate mismatch at level {level}");
         }
+
+        // Empty slice compressed as valid RFC-1950 stream round-trips to Ok([]),
+        // while a raw empty data buffer is rejected with CodecInvalid (matching twin.decode [] == None).
+        let empty_frame = compress_chunk(&[], 1);
+        assert_eq!(decompress_chunk(&empty_frame).unwrap(), Vec::<u8>::new());
+        let invalid_empty = CompressedFrame {
+            uncompressed_len: 0,
+            data: Vec::new(),
+        };
+        assert_eq!(
+            decompress_chunk(&invalid_empty),
+            Err(ArchiveError::CodecInvalid)
+        );
     }
 
     #[test]

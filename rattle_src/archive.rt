@@ -12,6 +12,7 @@ use bytes::{load32, load64};
 use checksum::adler32;
 use zip::{Error, compress, compress_bound, decompress};
 
+ghost { from Rattle.archive.types use ArchiveError };
 ghost { use Rattle.format.specs.Zlib as twin };
 
 /// Magic header for Rattle Solid Parallel Archives: "RTLZ".
@@ -100,20 +101,31 @@ pub fn compress_chunk(chunk: &[u8], level: u8) -> CompressedFrame
 }
 
 /// Decompresses a single Rattle Zlib solid chunk using Rattle's verified `zip::decompress`.
+/// Both soundness on `Ok` and completeness against false `Err` returns are pinned down:
+/// whenever `uncompressed_len ≤ MAX_CHUNK_SIZE` and `twin.decode` yields a payload of that length,
+/// every `Err` branch is refuted and `decompress_chunk` must return `Ok(plain)`.
 pub fn decompress_chunk(frame: &CompressedFrame) -> Result<Vec<u8>, ArchiveError>
     ensures {
         elim result [
-          | Ok plain ↦ (twin.decode frame.now.data.now ≡ Some plain) × (length plain ≡ frame.now.uncompressed_len)
-          | Err _ ↦ ⊤
+          | Ok plain ↦
+              (frame.now.uncompressed_len ≤ types.MAX_CHUNK_SIZE)
+              × (twin.decode frame.now.data.now ≡ Some plain.now)
+              × (length plain.now ≡ frame.now.uncompressed_len)
+          | Err ArchiveError.FrameTooLarge ↦
+              types.MAX_CHUNK_SIZE < frame.now.uncompressed_len
+          | Err ArchiveError.CodecInvalid ↦
+              twin.decode frame.now.data.now ≡ None
+          | Err ArchiveError.CodecTooSmall ↦
+              (all : List ℕ) → twin.decode frame.now.data.now ≡ Some all → frame.now.uncompressed_len < length all
+          | Err ArchiveError.LengthMismatch ↦
+              (all : List ℕ) × (twin.decode frame.now.data.now ≡ Some all) × (length all < frame.now.uncompressed_len)
+          | Err _ ↦ ⊥
         ]
     }
 {
     let expected = frame.uncompressed_len as usize;
     if expected > MAX_CHUNK_SIZE {
         return Err(ArchiveError::FrameTooLarge);
-    }
-    if expected == 0 && frame.data.is_empty() {
-        return Ok(Vec::new());
     }
     let mut out = Vec::zeroed(expected);
     match decompress(&frame.data, &mut out) {
